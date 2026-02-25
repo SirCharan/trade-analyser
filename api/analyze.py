@@ -1,22 +1,18 @@
 """
 Vercel serverless function for Trade Analyser.
-All backend logic (symbol_parser, trade_matcher, metrics) bundled into one file.
+Zero external dependencies - uses only Python stdlib.
 """
 import io
 import re
+import csv
 import json
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass, asdict
 from datetime import datetime, date
 from typing import Optional
+from http.server import BaseHTTPRequestHandler
 
-import pandas as pd
-from fastapi import FastAPI, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
-
-app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 # ━━━ Symbol Parser ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -45,6 +41,7 @@ def parse_symbol(symbol):
     if weekly_match:
         return {"underlying": underlying, "instrument_type": opt_type, "strike": float(weekly_match.group(4)), "is_monthly": False, "is_index": underlying in INDEX_UNDERLYINGS}
     return {"underlying": symbol, "instrument_type": "UNKNOWN", "strike": None, "is_monthly": False, "is_index": False}
+
 
 # ━━━ Trade Matcher ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -79,21 +76,37 @@ def _parse_dt(s):
 def _parse_date_only(s):
     return datetime.strptime(str(s).strip()[:10], "%Y-%m-%d").date()
 
-def match_trades(df):
+def match_trades(rows):
+    """FIFO trade matching. rows is a list of dicts from CSV."""
+    # Group by symbol
+    by_symbol = defaultdict(list)
+    for row in rows:
+        by_symbol[row["symbol"]].append(row)
+
     completed, open_positions = [], []
-    for symbol, group in df.groupby("symbol"):
+
+    for symbol, executions in by_symbol.items():
         parsed = parse_symbol(symbol)
         underlying, instrument_type, strike = parsed["underlying"], parsed["instrument_type"], parsed["strike"]
         is_monthly, is_idx = parsed["is_monthly"], parsed["is_index"]
-        executions = group.sort_values("order_execution_time").reset_index(drop=True)
+
+        # Sort by execution time
+        executions.sort(key=lambda r: r["order_execution_time"])
+
         position_queue, position_side = [], None
-        for _, row in executions.iterrows():
-            trade_type, qty, price = row["trade_type"], float(row["quantity"]), float(row["price"])
-            exec_time, expiry = str(row["order_execution_time"]), str(row["expiry_date"])
+
+        for row in executions:
+            trade_type = row["trade_type"]
+            qty = float(row["quantity"])
+            price = float(row["price"])
+            exec_time = row["order_execution_time"]
+            expiry = row["expiry_date"]
+
             if position_side is None:
                 position_side = trade_type
                 position_queue.append({"qty": qty, "price": price, "time": exec_time, "expiry": expiry})
                 continue
+
             if trade_type == position_side:
                 position_queue.append({"qty": qty, "price": price, "time": exec_time, "expiry": expiry})
             else:
@@ -123,6 +136,7 @@ def match_trades(df):
                 if remaining_qty > 0:
                     position_side = trade_type
                     position_queue.append({"qty": remaining_qty, "price": price, "time": exec_time, "expiry": expiry})
+
         for entry in position_queue:
             if entry["qty"] > 0:
                 open_positions.append(OpenPosition(
@@ -130,8 +144,10 @@ def match_trades(df):
                     side=position_side, price=entry["price"], quantity=entry["qty"],
                     entry_date=_parse_dt(entry["time"]).isoformat(), expiry_date=entry["expiry"], is_index=is_idx,
                 ))
+
     completed.sort(key=lambda t: t.exit_date)
     return completed, open_positions
+
 
 # ━━━ Metrics ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -235,9 +251,9 @@ def _instrument_analysis(trades):
     sbc = sorted(ut, key=lambda x: x["capital"], reverse=True)[:10]
     cc = [{"underlying": x["underlying"], "capital": x["capital"]} for x in sbc]
     lt = [t for t in trades if t.direction == "long"]; st = [t for t in trades if t.direction == "short"]
-    lp, sp2 = sum(t.pnl for t in lt), sum(t.pnl for t in st)
+    lp2, sp2 = sum(t.pnl for t in lt), sum(t.pnl for t in st)
     lw, sw = sum(1 for t in lt if t.pnl > 0), sum(1 for t in st if t.pnl > 0)
-    d = {"long": {"pnl": round(lp, 2), "trades": len(lt), "win_rate": round(lw/len(lt)*100, 2) if lt else 0},
+    d = {"long": {"pnl": round(lp2, 2), "trades": len(lt), "win_rate": round(lw/len(lt)*100, 2) if lt else 0},
          "short": {"pnl": round(sp2, 2), "trades": len(st), "win_rate": round(sw/len(st)*100, 2) if st else 0}}
     uld = defaultdict(lambda: {"long_pnl": 0, "short_pnl": 0, "long_trades": 0, "short_trades": 0, "is_index": False})
     for t in trades:
@@ -315,20 +331,104 @@ def _risk_metrics(trades):
         "scatter_data": [{"capital": round(t.capital_deployed, 2), "pnl": round(t.pnl, 2), "is_positive": t.pnl >= 0, "symbol": t.symbol} for t in trades],
     }
 
-# ━━━ API Endpoint ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-@app.post("/api/analyze")
-async def analyze(file: UploadFile = File(...)):
-    content = await file.read()
-    df = pd.read_csv(io.StringIO(content.decode("utf-8")))
-    df.columns = df.columns.str.strip().str.lower()
-    required = {"symbol", "trade_type", "quantity", "price", "order_execution_time", "expiry_date"}
-    missing = required - set(df.columns)
-    if missing:
-        return {"error": f"Missing columns: {missing}"}
-    completed, open_pos = match_trades(df)
-    return compute_all(completed, open_pos)
+# ━━━ Multipart Parser ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-@app.get("/api/health")
-async def health():
-    return {"status": "ok"}
+def parse_multipart(body, content_type):
+    """Extract file content from multipart/form-data body."""
+    # Get boundary from content-type
+    for part in content_type.split(";"):
+        part = part.strip()
+        if part.startswith("boundary="):
+            boundary = part[9:].strip('"')
+            break
+    else:
+        return None
+
+    boundary_bytes = ("--" + boundary).encode()
+    parts = body.split(boundary_bytes)
+
+    for part in parts:
+        if b"Content-Disposition" not in part:
+            continue
+        # Split headers from content
+        header_end = part.find(b"\r\n\r\n")
+        if header_end == -1:
+            continue
+        headers = part[:header_end].decode("utf-8", errors="replace")
+        content = part[header_end + 4:]
+        # Remove trailing \r\n--
+        if content.endswith(b"\r\n"):
+            content = content[:-2]
+        if content.endswith(b"--"):
+            content = content[:-2]
+        if content.endswith(b"\r\n"):
+            content = content[:-2]
+        if 'name="file"' in headers or 'filename=' in headers:
+            return content.decode("utf-8", errors="replace")
+
+    return None
+
+
+# ━━━ Vercel Handler ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+class handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length)
+            content_type = self.headers.get("Content-Type", "")
+
+            # Parse multipart to get CSV content
+            csv_content = parse_multipart(body, content_type)
+            if not csv_content:
+                self._json_response(400, {"error": "No CSV file found in request"})
+                return
+
+            # Parse CSV
+            reader = csv.DictReader(io.StringIO(csv_content))
+            rows = []
+            for row in reader:
+                # Normalize column names
+                cleaned = {k.strip().lower(): v.strip() for k, v in row.items()}
+                rows.append(cleaned)
+
+            if not rows:
+                self._json_response(400, {"error": "Empty CSV file"})
+                return
+
+            # Check required columns
+            required = {"symbol", "trade_type", "quantity", "price", "order_execution_time", "expiry_date"}
+            actual = set(rows[0].keys())
+            missing = required - actual
+            if missing:
+                self._json_response(400, {"error": f"Missing columns: {missing}"})
+                return
+
+            # Match trades and compute metrics
+            completed, open_pos = match_trades(rows)
+            result = compute_all(completed, open_pos)
+
+            self._json_response(200, result)
+
+        except Exception as e:
+            self._json_response(500, {"error": str(e)})
+
+    def do_GET(self):
+        self._json_response(200, {"status": "ok"})
+
+    def _json_response(self, status, data):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.end_headers()
